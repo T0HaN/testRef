@@ -12,7 +12,7 @@ from dependencies import templates, get_current_user
 from utils import (
     ALLOWED_AUDIO_EXTS, ALLOWED_AUDIO_TYPES, ALLOWED_IMAGE_EXTS, ALLOWED_IMAGE_TYPES, DEFAULT_MAX_UPLOAD_SIZE,
     MAX_AUDIO_UPLOAD_SIZE, get_db_connection, read_upload_limited,
-    upload_asset_file,
+    upload_asset_file, remove_storage_object,
 )
 
 creator_router = APIRouter(prefix="/creator", tags=["Asset Creator"])
@@ -42,13 +42,19 @@ def validate_pack_fields(title: str, author_price: float, discount_percentage: i
         raise HTTPException(status_code=400, detail="Скидка должна быть от 0 до 100%")
 
 
-async def store_upload(file: UploadFile, folder: str, *, allow_audio: bool = False) -> str:
+async def store_upload(
+        file: UploadFile, folder: str, *, allow_audio: bool = False,
+        owner_id: Optional[int] = None, category: str = "asset"
+) -> str:
     allowed_types = ALLOWED_AUDIO_TYPES if allow_audio else ALLOWED_IMAGE_TYPES
     allowed_extensions = ALLOWED_AUDIO_EXTS if allow_audio else ALLOWED_IMAGE_EXTS
     max_size = MAX_AUDIO_UPLOAD_SIZE if allow_audio else DEFAULT_MAX_UPLOAD_SIZE
     try:
         content = await read_upload_limited(file, allowed_types, max_size, allowed_extensions)
-        return upload_asset_file(content, file.filename or "upload", file.content_type or "", folder=folder)
+        return upload_asset_file(
+            content, file.filename or "upload", file.content_type or "",
+            folder=folder, owner_id=owner_id, category=category
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -66,7 +72,7 @@ def calc_market_price(author_price: Decimal) -> Decimal:
 @creator_router.get("/", response_class=HTMLResponse)
 async def creator_dashboard(
         request: Request,
-        tab: str = "packs",
+        tab: str = "assets",
         current_user: dict = Depends(get_current_user)
 ):
     with get_db_connection() as conn:
@@ -87,8 +93,8 @@ async def creator_dashboard(
 
             # 2. Загрузка строительных ассетов
             cur.execute("""
-                SELECT id, asset_type, title, description, cover_image_url, 
-                       license_type, created_at, updated_at
+                SELECT id, asset_type, title, description, cover_image_url,
+                       license_type, is_published, created_at, updated_at
                 FROM marketplace_assets
                 WHERE author_id = %s
                 ORDER BY updated_at DESC
@@ -99,7 +105,7 @@ async def creator_dashboard(
         "user": current_user,
         "packs": packs,
         "assets": assets,
-        "active_tab": tab if tab in ["packs", "assets"] else "packs"
+        "active_tab": "assets"
     })
 
 
@@ -128,6 +134,7 @@ async def create_asset(
         asset_type: str = Form(...),
         description: str = Form(""),
         license_type: str = Form("personal"),
+        is_published: bool = Form(False),
         metadata_json: str = Form("{}"),
         cover_image: UploadFile = File(None),
         content_file: UploadFile = File(None),
@@ -143,21 +150,31 @@ async def create_asset(
 
     cover_url = None
     if cover_image and cover_image.filename:
-        cover_url = await store_upload(cover_image, "covers")
+        cover_url = await store_upload(cover_image, "covers", owner_id=current_user['id'], category="asset_cover")
 
     content_url = None
     if content_file and content_file.filename:
-        content_url = await store_upload(content_file, "content", allow_audio=asset_type == "music")
+        content_url = await store_upload(
+            content_file, "content", allow_audio=asset_type == "music",
+            owner_id=current_user['id'], category="asset_content"
+        )
 
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE users SET is_creator = TRUE WHERE id = %s AND is_creator = FALSE", (current_user['id'],))
 
             cur.execute("""
-                INSERT INTO marketplace_assets (author_id, asset_type, title, description, cover_image_url, license_type)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO marketplace_assets
+                    (author_id, asset_type, title, description, cover_image_url, license_type,
+                     is_published, published_at, published_by)
+                VALUES (%s, %s, %s, %s, %s, %s, %s,
+                        CASE WHEN %s THEN NOW() ELSE NULL END,
+                        CASE WHEN %s THEN %s ELSE NULL END)
                 RETURNING id
-            """, (current_user['id'], asset_type, title.strip(), description.strip(), cover_url, license_type))
+            """, (
+                current_user['id'], asset_type, title.strip(), description.strip(), cover_url,
+                license_type, is_published, is_published, is_published, current_user['id']
+            ))
             asset_id = cur.fetchone()[0]
 
             if asset_type == 'monster':
@@ -269,6 +286,7 @@ async def update_asset(
         title: str = Form(...),
         description: str = Form(""),
         license_type: str = Form("personal"),
+        is_published: bool = Form(False),
         metadata_json: str = Form("{}"),
         cover_image: UploadFile = File(None),
         content_file: UploadFile = File(None),
@@ -296,19 +314,28 @@ async def update_asset(
 
             cover_url = existing["cover_image_url"]
             if cover_image and cover_image.filename:
-                cover_url = await store_upload(cover_image, "covers")
+                cover_url = await store_upload(cover_image, "covers", owner_id=current_user['id'], category="asset_cover")
 
             content_url = None
             if content_file and content_file.filename:
                 content_url = await store_upload(
-                    content_file, "content", allow_audio=existing['asset_type'] == "music"
+                    content_file, "content", allow_audio=existing['asset_type'] == "music",
+                    owner_id=current_user['id'], category="asset_content"
                 )
 
             cur.execute("""
                 UPDATE marketplace_assets 
-                SET title = %s, description = %s, cover_image_url = %s, license_type = %s, updated_at = NOW()
+                SET title = %s, description = %s, cover_image_url = %s, license_type = %s,
+                    is_published = %s,
+                    published_at = CASE WHEN %s THEN COALESCE(published_at, NOW()) ELSE NULL END,
+                    published_by = CASE WHEN %s THEN %s ELSE NULL END,
+                    updated_at = NOW()
                 WHERE id = %s AND author_id = %s
-            """, (title.strip(), description.strip(), cover_url, license_type, str(asset_id), current_user['id']))
+            """, (
+                title.strip(), description.strip(), cover_url, license_type,
+                is_published, is_published, is_published, current_user['id'],
+                str(asset_id), current_user['id']
+            ))
 
             atype = existing['asset_type']
             if atype == 'monster':
@@ -366,10 +393,17 @@ async def update_asset(
 @creator_router.post("/assets/{asset_id}/delete")
 async def delete_asset(asset_id: UUID, current_user: dict = Depends(get_current_user)):
     with get_db_connection() as conn:
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""
+                SELECT cover_image_url FROM marketplace_assets
+                WHERE id = %s AND author_id = %s
+            """, (str(asset_id), current_user['id']))
+            existing = cur.fetchone()
             cur.execute("DELETE FROM marketplace_assets WHERE id = %s AND author_id = %s",
                         (str(asset_id), current_user['id']))
             conn.commit()
+    if existing:
+        remove_storage_object(existing.get("cover_image_url"), current_user['id'])
 
     return RedirectResponse(url="/creator?tab=assets&success=deleted", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -427,7 +461,7 @@ async def create_pack(
 
     cover_url = None
     if cover_image and cover_image.filename:
-        cover_url = await store_upload(cover_image, "pack_covers")
+        cover_url = await store_upload(cover_image, "pack_covers", owner_id=current_user['id'], category="pack_cover")
 
     author_price_dec = Decimal(str(max(0.0, author_price)))
 
@@ -533,7 +567,7 @@ async def update_pack(
 
             cover_url = existing["cover_image_url"]
             if cover_image and cover_image.filename:
-                cover_url = await store_upload(cover_image, "pack_covers")
+                cover_url = await store_upload(cover_image, "pack_covers", owner_id=current_user['id'], category="pack_cover")
 
             cur.execute("""
                 UPDATE packs 
@@ -558,8 +592,12 @@ async def update_pack(
 @creator_router.post("/packs/{pack_id}/delete")
 async def delete_pack(pack_id: UUID, current_user: dict = Depends(get_current_user)):
     with get_db_connection() as conn:
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT cover_image_url FROM packs WHERE id = %s AND author_id = %s", (str(pack_id), current_user['id']))
+            existing = cur.fetchone()
             cur.execute("DELETE FROM packs WHERE id = %s AND author_id = %s", (str(pack_id), current_user['id']))
             conn.commit()
+    if existing:
+        remove_storage_object(existing.get("cover_image_url"), current_user['id'])
 
     return RedirectResponse(url="/creator?tab=packs&success=deleted", status_code=status.HTTP_303_SEE_OTHER)

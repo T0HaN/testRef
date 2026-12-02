@@ -12,11 +12,11 @@ from dependencies import templates
 from utils import (
     init_static_data,
     init_redis, close_redis,
-    init_monsters_table, init_scenes_table
+    init_monsters_table, init_scenes_table, init_subscription_tables
 )
 
 # Импорт наших модулей
-from routers import auth, characters, master, player, websockets, dashboard, profile, creator, market
+from routers import auth, characters, master, player, websockets, dashboard, profile, creator, market, subscription
 
 import utils
 
@@ -40,6 +40,9 @@ async def lifespan(app: FastAPI):
     # Инициализация таблицы монстров (создаст таблицу, если её нет)
     print("\n🗃️ Инициализация таблицы монстров...")
     init_monsters_table()
+
+    # Подписки, публикация ассетов и квоты пользовательского хранилища.
+    init_subscription_tables()
 
     # Таблица сцен используется VTT и должна существовать до первого запроса.
     init_scenes_table()
@@ -275,6 +278,7 @@ app.include_router(dashboard.router)
 app.include_router(profile.profile_router)
 app.include_router(creator.creator_router)
 app.include_router(market.market_router)
+app.include_router(subscription.subscription_router)
 
 # === Запуск ===
 if __name__ == "__main__":

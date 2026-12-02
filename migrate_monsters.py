@@ -37,6 +37,7 @@ def migrate_monsters():
                 actions JSONB,
                 legendary_actions JSONB,
                 token_path TEXT,
+                is_extended BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -49,6 +50,7 @@ def migrate_monsters():
             print("✅ Столбец token_path добавлен.")
         else:
             print("ℹ️ Столбец token_path уже существует.")
+        cur.execute("ALTER TABLE monsters ADD COLUMN IF NOT EXISTS is_extended BOOLEAN DEFAULT FALSE")
 
         # Очищаем таблицу
         cur.execute("TRUNCATE TABLE monsters RESTART IDENTITY")

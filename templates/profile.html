@@ -31,6 +31,25 @@
             {% endif %}
         </div>
 
+        <section class="profile-card">
+            <div class="section-header">
+                <span class="section-icon">✨</span>
+                <h2>Folio Plus</h2>
+            </div>
+            {% if subscription.active %}
+                <p>Подписка активна до {{ subscription.expires_at.strftime('%d.%m.%Y %H:%M') if subscription.expires_at else '—' }}.</p>
+                <p>Рынок и расширенный бестиарий доступны. Хранилище безлимитное.</p>
+            {% else %}
+                <p>Бесплатный тариф: рынок и расширенный бестиарий закрыты.</p>
+                {% if storage_limit is not none %}
+                    <p>Хранилище: {{ (storage_used / 1024 / 1024)|round(2) }} из {{ (storage_limit / 1024 / 1024)|round(0) }} МБ.</p>
+                {% endif %}
+            {% endif %}
+            <a href="/subscription">Управление подпиской →</a>
+        </section>
+
+        <div class="ornament">❖ ❖ ❖</div>
+
         <!-- СЕКЦИЯ 1: СМЕНА ПОЧТЫ -->
         <section class="profile-card">
             <div class="section-header">

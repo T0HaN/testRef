@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     # Включать только после миграции, добавляющей users.balance.
     MARKETPLACE_PURCHASES_ENABLED: bool = False
 
+    # === SUBSCRIPTIONS / USER STORAGE ===
+    # Платёжный провайдер пока заменён тестовой заглушкой. Длительность
+    # подписки намеренно вынесена в настройки, чтобы её можно было менять
+    # без правки бизнес-логики.
+    SUBSCRIPTION_DURATION_DAYS: int = Field(default=1, ge=1)
+    FREE_STORAGE_LIMIT_BYTES: int = Field(default=100 * 1024 * 1024, ge=0)
+    SUBSCRIPTION_PLAN_CODE: str = "plus"
+    SUBSCRIPTION_PROVIDER: str = "stub"
+
     # === DIRECTORIES ===
     DATA_DIR: Path = BASE_DIR / "data"
     # Локальное хранилище пользовательских файлов. Карты и ассеты не зависят

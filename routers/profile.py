@@ -9,7 +9,10 @@ import psycopg2.extras
 
 from config import settings
 from dependencies import templates, get_current_user
-from utils import get_db_connection, get_redis_client, send_email_sync
+from utils import (
+    get_db_connection, get_redis_client, send_email_sync,
+    get_subscription_status, get_storage_limit, get_storage_usage,
+)
 
 profile_router = APIRouter(prefix="/profile", tags=["Profile"])
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -36,6 +39,9 @@ async def view_profile(
 
     return templates.TemplateResponse(request, "profile.html", context={
         "user": user,
+        "subscription": get_subscription_status(current_user['id']),
+        "storage_used": get_storage_usage(current_user['id']),
+        "storage_limit": get_storage_limit(current_user['id']),
         "success": request.query_params.get("success"),
         "error": request.query_params.get("error"),
         "info": request.query_params.get("info")

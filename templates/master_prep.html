@@ -428,7 +428,12 @@
             </label>
 
             <div style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 0.5rem;">
-                Подключить готовые паки:
+                {% if extended_enabled %}
+                    Опубликованные монстры сообщества доступны по подписке.
+                {% else %}
+                    Расширенный бестиарий доступен по подписке.
+                    <a href="/subscription" style="color: var(--accent-gold);">Открыть подписку</a>
+                {% endif %}
             </div>
 
             <div id="packsList" style="display: flex; flex-direction: column; gap: 0.5rem;">
@@ -442,7 +447,7 @@
                 </label>
                 {% else %}
                 <div style="font-size: 0.8rem; color: var(--text-secondary); text-align: center; padding: 1rem 0;">
-                    Нет доступных паков с монстрами.
+                    Нет дополнительных монстров.
                 </div>
                 {% endfor %}
             </div>
@@ -543,16 +548,16 @@
     }
 
     const baseMonsters = baseMonstersRaw.map(m => normalizeMonster(m, 'base'));
-    const packMonsters = packMonstersRaw.map(m => normalizeMonster(m, 'pack'));
+    const packMonsters = packMonstersRaw.map(m => normalizeMonster(m, m.source_type || 'pack'));
     const myCustomMonsters = myCustomMonstersRaw.map(m => normalizeMonster(m, 'creator'));
 
     function buildMonstersPool() {
         const pool = [...baseMonsters];
         const addedNames = new Set(baseMonsters.map(m => m.name));
 
-        // 1. Добавляем монстров из активных паков
+        // 1. Добавляем опубликованных монстров рынка и старых активных паков
         packMonsters.forEach(m => {
-            if (activePackIds.has(m.pack_id)) {
+            if (m.source_type === 'market' || activePackIds.has(m.pack_id)) {
                 pool.push(m);
                 addedNames.add(m.name);
             }
@@ -647,7 +652,9 @@
         filteredMonsters.forEach((monster, idx) => {
             const isSelected = (currentMonster && currentMonster.name === monster.name);
             let badgeHtml = '';
-            if (monster.source_type === 'pack') {
+            if (monster.source_type === 'market') {
+                badgeHtml = '<span class="source-badge pack">Рынок</span>';
+            } else if (monster.source_type === 'pack') {
                 badgeHtml = '<span class="source-badge pack">Пак</span>';
             } else if (monster.source_type === 'creator') {
                 badgeHtml = '<span class="source-badge creator">Кузня</span>';
@@ -730,7 +737,9 @@
             : '';
 
         let badgeHtml = '';
-        if (monster.source_type === 'pack') {
+        if (monster.source_type === 'market') {
+            badgeHtml = '<span class="source-badge pack">Из рынка</span>';
+        } else if (monster.source_type === 'pack') {
             badgeHtml = '<span class="source-badge pack">Из пака</span>';
         } else if (monster.source_type === 'creator') {
             badgeHtml = '<span class="source-badge creator">Из Кузни</span>';

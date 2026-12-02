@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ asset.title }} • Лавка древностей</title>
+    <link rel="stylesheet" href="/static/css/MainMenu.css?v=2">
+    <link rel="stylesheet" href="/static/css/creator.css?v=2">
+</head>
+<body>
+    <main class="creator-dashboard-container" style="padding: 2rem 1.5rem; max-width: 900px; margin: 0 auto;">
+        <p><a href="/market">← Вернуться в каталог</a></p>
+        <section class="profile-card">
+            <h1>{{ asset.title }}</h1>
+            <p>Тип: {{ asset.asset_type }} · Автор: {{ asset.author_name }}</p>
+            <p>{{ asset.description or 'Описание отсутствует.' }}</p>
+            <p><strong>Бесплатно для подписчиков</strong></p>
+            {% if asset.is_owned %}
+                <p class="msg success">Ассет уже добавлен в вашу библиотеку.</p>
+            {% else %}
+                <form method="post" action="/market/asset/{{ asset.id }}/add">
+                    <button type="submit">Добавить в библиотеку</button>
+                </form>
+            {% endif %}
+        </section>
+    </main>
+    {% include 'components/dashboard_sidebar.html' %}
+</body>
+</html>

@@ -487,6 +487,7 @@ async def upload_token(char_id: int, token_data: TokenUpload, current_user: dict
                 extension = 'png'
 
             image_bytes = base64.b64decode(encoded)
+            utils.ensure_storage_available(current_user['id'], len(image_bytes))
             file_name = f"tokens/char_{char_id}_{uuid.uuid4().hex[:8]}.{extension}"
 
             utils.s3_client.put_object(
@@ -497,6 +498,10 @@ async def upload_token(char_id: int, token_data: TokenUpload, current_user: dict
             )
 
             char['token_image'] = f"/media/{file_name}"
+            utils.register_storage_object(
+                current_user['id'], char['token_image'], len(image_bytes),
+                content_type, "character_token"
+            )
         except Exception as e:
             print(f"Ошибка загрузки токена в S3: {e}")
             return {"status": "error", "error": "Не удалось загрузить изображение в хранилище"}
@@ -584,7 +589,10 @@ async def save_description(
                 })
 
             await char_image.seek(0)
-            image_url = await upload_image_to_s3(char_image, prefix=f"portrait_char_{char_id}")
+            image_url = await upload_image_to_s3(
+                char_image, prefix=f"portrait_char_{char_id}",
+                owner_id=current_user['id'], category="character_portrait"
+            )
             char['description_image'] = image_url
 
         save_chars(current_user['username'], chars)

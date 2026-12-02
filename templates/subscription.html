@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Подписка • Folio</title>
+    <link rel="stylesheet" href="/static/css/MainMenu.css?v=2">
+    <link rel="stylesheet" href="/static/css/profile.css?v=1">
+</head>
+<body>
+    <main class="main-content" style="max-width: 760px; margin: 0 auto; padding: 2rem;">
+        <header class="page-header">
+            <h1 class="page-title">Folio Plus</h1>
+            <p class="page-subtitle">Единая подписка для рынка, расширенного бестиария и безлимитного хранения.</p>
+        </header>
+
+        {% if request.query_params.get('success') == 'activated' %}
+            <div class="msg success">Подписка активирована в тестовом режиме.</div>
+        {% elif request.query_params.get('success') == 'cancelled' %}
+            <div class="msg info">Автопродление отключено. Доступ сохранится до конца периода.</div>
+        {% endif %}
+
+        <section class="profile-card">
+            <h2>{% if subscription.active %}Подписка активна{% else %}Бесплатный тариф{% endif %}</h2>
+            {% if subscription.active %}
+                <p>Доступ до: <strong>{{ subscription.expires_at.strftime('%d.%m.%Y %H:%M') if subscription.expires_at else '—' }}</strong></p>
+                <p>Платёжный провайдер: тестовая заглушка.</p>
+                <form method="post" action="/subscription/cancel">
+                    <button type="submit">Отключить автопродление</button>
+                </form>
+            {% else %}
+                <p>Рынок и расширенный бестиарий доступны подписчикам.</p>
+                <form method="post" action="/subscription/activate">
+                    <button type="submit">Активировать тестовую подписку</button>
+                </form>
+            {% endif %}
+        </section>
+
+        <section class="profile-card">
+            <h2>Хранилище</h2>
+            {% if storage_limit is none %}
+                <p>Использовано: {{ (storage_used / 1024 / 1024)|round(2) }} МБ. Лимит отсутствует.</p>
+            {% else %}
+                <p>Использовано {{ (storage_used / 1024 / 1024)|round(2) }} из {{ (storage_limit / 1024 / 1024)|round(0) }} МБ.</p>
+                <div style="height: 8px; background: #302d26; border-radius: 4px; overflow: hidden;">
+                    <div style="width: {{ storage_percent }}%; height: 100%; background: var(--accent-gold, #c9a961);"></div>
+                </div>
+            {% endif %}
+        </section>
+
+        <p><a href="/dashboard">← Вернуться в кабинет</a></p>
+    </main>
+    {% include 'components/dashboard_sidebar.html' %}
+</body>
+</html>

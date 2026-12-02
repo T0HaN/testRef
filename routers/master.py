@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request, Depends, Form, HTTPException, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse, FileResponse
 from psycopg2.extras import RealDictCursor
+from config import settings
 
 from models import RewardRequest, RollRequest
 from dependencies import get_current_user, templates
@@ -42,66 +43,22 @@ def cleanup_stale_players(room_id: str, timeout_seconds: int = 300):
 
 
 def get_prep_monsters_payload(user_id: int) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    Загружает:
-    1. Базовых монстров (SRD).
-    2. Доступные пользователю паки с монстрами.
-    3. Монстров, входящих в эти паки.
-    4. Всех личных монстров мастера из Кузни (marketplace_assets).
-    """
+    """Загружает базовый и расширенный бестиарий с учетом подписки."""
+    from utils import has_active_subscription
+
+    subscribed = has_active_subscription(user_id)
     with get_db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # 1. Базовые монстры
             cur.execute("""
                 SELECT 
                     id, name, meta, armor_class, hit_points, hit_dice, speed, 
                     attributes, challenge_rating, traits, actions, legendary_actions, 
-                    token_path AS token_image
-                FROM monsters 
+                    token_path AS token_image, is_extended
+                FROM monsters
+                WHERE (%s = TRUE OR COALESCE(is_extended, FALSE) = FALSE)
                 ORDER BY name ASC
-            """)
+            """, (subscribed,))
             base_monsters = cur.fetchall()
-
-            # 2. Доступные пользователю паки с монстрами (свои созданные + купленные)
-            cur.execute("""
-                SELECT DISTINCT p.id, p.title, COUNT(ma.id) AS monster_count
-                FROM packs p
-                JOIN pack_assets pa ON p.id = pa.pack_id
-                JOIN marketplace_assets ma ON pa.asset_id = ma.id
-                LEFT JOIN user_purchases up ON p.id = up.pack_id
-                WHERE ma.asset_type = 'monster'
-                  AND (p.author_id = %s OR up.user_id = %s)
-                GROUP BY p.id, p.title
-                ORDER BY p.title ASC
-            """, (user_id, user_id))
-            user_packs = cur.fetchall()
-
-            pack_monsters = []
-            if user_packs:
-                pack_ids = [str(p['id']) for p in user_packs]
-                # 3. Ассеты монстров из этих паков
-                cur.execute("""
-                    SELECT 
-                        ma.title AS name,
-                        cm.armor_class,
-                        cm.hit_points,
-                        cm.challenge_rating,
-                        cm.speed,
-                        cm.meta,
-                        cm.attributes,
-                        cm.traits,
-                        cm.actions,
-                        cm.legendary_actions,
-                        cm.token_url AS token_image,
-                        pa.pack_id
-                    FROM pack_assets pa
-                    JOIN marketplace_assets ma ON pa.asset_id = ma.id
-                    JOIN custom_monsters cm ON ma.id = cm.asset_id
-                    WHERE pa.pack_id = ANY(%s::uuid[])
-                """, (pack_ids,))
-                pack_monsters = cur.fetchall()
-
-            # 4. ВСЕ собственные монстры автора из Кузни
             cur.execute("""
                 SELECT 
                     ma.id,
@@ -123,11 +80,26 @@ def get_prep_monsters_payload(user_id: int) -> Dict[str, List[Dict[str, Any]]]:
             """, (user_id,))
             my_custom_monsters = cur.fetchall()
 
+            published_monsters = []
+            if subscribed:
+                cur.execute("""
+                    SELECT ma.id, ma.title AS name, cm.armor_class, cm.hit_points,
+                           cm.challenge_rating, cm.speed, cm.meta, cm.attributes,
+                           cm.traits, cm.actions, cm.legendary_actions,
+                           cm.token_url AS token_image, 'market' AS source_type
+                    FROM marketplace_assets ma
+                    JOIN custom_monsters cm ON ma.id = cm.asset_id
+                    WHERE ma.asset_type = 'monster' AND ma.is_published = TRUE
+                    ORDER BY ma.updated_at DESC
+                """)
+                published_monsters = cur.fetchall()
+
     return {
         "monsters": base_monsters,
-        "user_packs": user_packs,
-        "pack_monsters": pack_monsters,
-        "my_custom_monsters": my_custom_monsters
+        "user_packs": [],
+        "pack_monsters": published_monsters,
+        "my_custom_monsters": my_custom_monsters,
+        "extended_enabled": subscribed,
     }
 
 
@@ -668,7 +640,10 @@ async def api_upload_scene(
                 return JSONResponse(status_code=403, content={"status": "error", "message": "Access denied"})
 
     try:
-        background_url = await upload_image_to_local(file, prefix="scenes", max_size=15 * 1024 * 1024)
+        background_url = await upload_image_to_local(
+            file, prefix="scenes", max_size=15 * 1024 * 1024,
+            owner_id=current_user['id'], category="scene"
+        )
         scene = create_scene(room_id, name, background_url, width, height)
 
         if 'created_at' in scene and scene['created_at']:
@@ -750,7 +725,8 @@ async def api_room_assets(
             cur.execute("SELECT id FROM rooms WHERE id = %s AND master_id = %s", (room_id, current_user['id']))
             if not cur.fetchone():
                 return JSONResponse(status_code=403, content={"status": "error", "message": "Access denied"})
-            params = [current_user['id'], current_user['id']]
+            from utils import has_active_subscription
+            params = [current_user['id'], current_user['id'], current_user['id'], has_active_subscription(current_user['id'])]
             type_clause = "AND a.asset_type = %s" if asset_type else ""
             if asset_type:
                 params.append(asset_type)
@@ -768,10 +744,10 @@ async def api_room_assets(
                 LEFT JOIN packs p ON p.id = pa.pack_id
                 WHERE (a.author_id = %s OR EXISTS (
                     SELECT 1 FROM purchases pur WHERE pur.buyer_id = %s AND pur.pack_id = p.id
-                ) OR p.author_id = %s)
+                ) OR p.author_id = %s OR (a.is_published = TRUE AND %s = TRUE))
                 {type_clause}
                 ORDER BY a.asset_type, a.title
-            """, [current_user['id'], current_user['id'], current_user['id'], *([asset_type] if asset_type else [])])
+            """, [*params, *([asset_type] if asset_type else [])])
             assets = [dict(row) for row in cur.fetchall()]
     return JSONResponse(content={"status": "ok", "assets": assets})
 
@@ -940,7 +916,9 @@ async def api_upload_prop(
         current_user: dict = Depends(get_current_user)
 ):
     try:
-        image_url = await upload_image_to_s3(file, prefix="props")
+        image_url = await upload_image_to_s3(
+            file, prefix="props", owner_id=current_user['id'], category="prop"
+        )
 
         with get_db_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -972,7 +950,10 @@ async def new_monster_form(request: Request, room_id: Optional[str] = None,
         name="add_monster.html",
         context={
             "room_id": room_id,
-            "csrf_token": token
+            "csrf_token": token,
+            "is_admin": current_user.get("username", "").lower() in {
+                name.strip().lower() for name in settings.ADMIN_USERNAMES.split(",") if name.strip()
+            }
         }
     )
 def _parse_list_field(value: str) -> list:
@@ -1007,11 +988,14 @@ async def create_monster(
     attr_wis: int = Form(10),
     attr_cha: int = Form(10),
     token_image: UploadFile = File(...),
+    is_extended: bool = Form(False),
     room_id: Optional[str] = Form(None),
     current_user: dict = Depends(get_current_user)
 ):
     try:
-        token_path = await upload_image_to_s3(token_image, prefix="monsters")
+        token_path = await upload_image_to_s3(
+            token_image, prefix="monsters", owner_id=current_user['id'], category="monster"
+        )
 
         attrs = {"STR": attr_str, "DEX": attr_dex, "CON": attr_con,
                  "INT": attr_int, "WIS": attr_wis, "CHA": attr_cha}
@@ -1021,11 +1005,15 @@ async def create_monster(
 
         with get_db_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                admin_usernames = {
+                    name.strip().lower() for name in settings.ADMIN_USERNAMES.split(",") if name.strip()
+                }
+                is_extended = is_extended and current_user.get("username", "").lower() in admin_usernames
                 cur.execute("""
-                    INSERT INTO monsters (name, meta, armor_class, hit_points, hit_dice, speed, attributes, challenge_rating, traits, actions, legendary_actions, token_path)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO monsters (name, meta, armor_class, hit_points, hit_dice, speed, attributes, challenge_rating, traits, actions, legendary_actions, token_path, is_extended)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
-                """, (name, meta, armor_class, hit_points, hit_dice, speed, json.dumps(attrs), challenge_rating, json.dumps(traits_list), json.dumps(actions_list), json.dumps(leg_actions_list), token_path))
+                """, (name, meta, armor_class, hit_points, hit_dice, speed, json.dumps(attrs), challenge_rating, json.dumps(traits_list), json.dumps(actions_list), json.dumps(leg_actions_list), token_path, is_extended))
                 conn.commit()
 
         if room_id:

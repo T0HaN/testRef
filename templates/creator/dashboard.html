@@ -60,24 +60,16 @@
         <div class="flex-between" style="margin-bottom: 1.5rem;">
             <div>
                 <h1 class="realm-title" style="margin-bottom: 0.25rem; text-align: left;">⚒️ Кузня Творца</h1>
-                <p class="subtitle" style="text-align: left; margin-bottom: 0;">Управление торговыми комплектами и строительными блоками</p>
+                <p class="subtitle" style="text-align: left; margin-bottom: 0;">Создание и публикация бесплатных ассетов</p>
             </div>
             <div style="display: flex; gap: 0.75rem;">
-                {% if active_tab == 'packs' %}
-                    <a href="/creator/packs/new" class="btn-create">+ Собрать пак</a>
-                {% else %}
-                    <a href="/creator/assets/new" class="btn-create">+ Создать ассет</a>
-                {% endif %}
+                <a href="/creator/assets/new" class="btn-create">+ Создать ассет</a>
                 <a href="/dashboard" class="btn-action" style="padding: 0.6rem 1.2rem; border: 1px solid var(--border-color); border-radius: 6px; text-decoration: none; color: var(--text-primary);">В меню</a>
             </div>
         </div>
 
         <!-- ВКЛАДКИ -->
         <div class="tabs-header">
-            <a href="/creator?tab=packs" class="tab-btn {% if active_tab == 'packs' %}active{% endif %}">
-                <span>📦 Торговые Паки</span>
-                <span class="tab-count">{{ packs|length }}</span>
-            </a>
             <a href="/creator?tab=assets" class="tab-btn {% if active_tab == 'assets' %}active{% endif %}">
                 <span>🧩 Склад Ассетов</span>
                 <span class="tab-count">{{ assets|length }}</span>
@@ -144,6 +136,7 @@
                         <p class="asset-desc">{{ asset.description or 'Без описания' }}</p>
                         <div class="asset-meta">
                             <span class="license-tag">{{ 'Commercial' if asset.license_type == 'commercial' else 'Personal' }}</span>
+                            <span class="status-badge {{ 'pub' if asset.is_published else '' }}">{{ 'Опубликован' if asset.is_published else 'Приватный' }}</span>
                         </div>
                     </div>
                     <div class="asset-actions">

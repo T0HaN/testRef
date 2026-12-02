@@ -62,6 +62,18 @@ async def get_current_user(
     return user_data
 
 
+async def require_subscription(current_user: dict = Depends(get_current_user)) -> dict:
+    """Проверяет доступ к функциям единой подписки."""
+    from utils import has_active_subscription
+
+    if not has_active_subscription(current_user['id']):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Для этого раздела нужна активная подписка"
+        )
+    return current_user
+
+
 # === Устаревшие проверки ролей (оставляем заглушки или удаляем) ===
 # Больше нет глобальных ролей 'master'/'player' у аккаунтов.
 # Права Мастера теперь проверяются внутри конкретных комнат по master_id.

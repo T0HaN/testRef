@@ -225,9 +225,259 @@ def init_monsters_table():
                 cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='monsters' AND column_name='token_path'")
                 if not cur.fetchone():
                     cur.execute("ALTER TABLE monsters ADD COLUMN token_path TEXT")
+                cur.execute("ALTER TABLE monsters ADD COLUMN IF NOT EXISTS is_extended BOOLEAN DEFAULT FALSE")
                 conn.commit()
     except Exception as e:
         print(f"❌ Ошибка инициализации таблицы monsters: {e}")
+
+
+def init_subscription_tables():
+    """Инициализирует таблицы подписки, квот и публикации.
+
+    В проекте пока нет отдельного механизма миграций, поэтому эта небольшая
+    идемпотентная инициализация позволяет развернуть новую функциональность на
+    существующей базе без ручного SQL. Полноценные миграции можно добавить
+    позже, сохранив ту же схему.
+    """
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS subscription_plans (
+                        code TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+                        storage_limit_bytes BIGINT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute("""
+                    INSERT INTO subscription_plans
+                        (code, title, duration_days, storage_limit_bytes)
+                    VALUES (%s, %s, %s, NULL)
+                    ON CONFLICT (code) DO UPDATE SET
+                        duration_days = EXCLUDED.duration_days,
+                        storage_limit_bytes = EXCLUDED.storage_limit_bytes,
+                        updated_at = CURRENT_TIMESTAMP
+                """, (
+                    settings.SUBSCRIPTION_PLAN_CODE,
+                    "Folio Plus",
+                    settings.SUBSCRIPTION_DURATION_DAYS,
+                ))
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS user_subscriptions (
+                        id BIGSERIAL PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        plan_code TEXT NOT NULL REFERENCES subscription_plans(code),
+                        status TEXT NOT NULL DEFAULT 'active',
+                        provider TEXT NOT NULL DEFAULT 'stub',
+                        provider_subscription_id TEXT,
+                        started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMP NOT NULL,
+                        cancel_at_period_end BOOLEAN NOT NULL DEFAULT FALSE,
+                        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_user_subscriptions_active
+                    ON user_subscriptions (user_id, status, expires_at)
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS storage_objects (
+                        id BIGSERIAL PRIMARY KEY,
+                        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        object_url TEXT NOT NULL UNIQUE,
+                        object_key TEXT NOT NULL,
+                        size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+                        content_type TEXT,
+                        category TEXT NOT NULL DEFAULT 'upload',
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_storage_objects_owner
+                    ON storage_objects (owner_id)
+                """)
+                conn.commit()
+    except Exception as e:
+        print(f"❌ Ошибка инициализации подписок и квот: {e}")
+
+    # Эти ALTER-операции относятся к таблицам, которые исторически создаются
+    # внешней схемой проекта. Ошибка в старой схеме не должна блокировать
+    # запуск остальных возможностей приложения.
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("ALTER TABLE marketplace_assets ADD COLUMN IF NOT EXISTS is_published BOOLEAN NOT NULL DEFAULT FALSE")
+                cur.execute("ALTER TABLE marketplace_assets ADD COLUMN IF NOT EXISTS published_at TIMESTAMP")
+                cur.execute("ALTER TABLE marketplace_assets ADD COLUMN IF NOT EXISTS published_by INTEGER")
+                conn.commit()
+    except Exception as e:
+        print(f"⚠️ Не удалось добавить поля публикации ассетов: {e}")
+
+    # Переносит уже опубликованные паки в новую модель публикации отдельных
+    # ассетов. Старые покупки и паки при этом не удаляются.
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE marketplace_assets ma
+                    SET is_published = TRUE, published_at = COALESCE(published_at, NOW())
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM pack_assets pa
+                        JOIN packs p ON p.id = pa.pack_id
+                        WHERE pa.asset_id = ma.id AND p.is_published = TRUE
+                    )
+                """)
+                conn.commit()
+    except Exception:
+        # Установка без старых таблиц паков продолжает работать в новой модели.
+        pass
+
+
+def get_subscription_status(user_id: int) -> dict:
+    """Возвращает актуальный статус подписки пользователя."""
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT us.*, sp.title, sp.duration_days, sp.storage_limit_bytes
+                    FROM user_subscriptions us
+                    JOIN subscription_plans sp ON sp.code = us.plan_code
+                    WHERE us.user_id = %s
+                    ORDER BY us.expires_at DESC
+                    LIMIT 1
+                """, (user_id,))
+                row = cur.fetchone()
+                if not row:
+                    return {"active": False, "plan_code": None, "expires_at": None}
+                active = row["status"] == "active" and row["expires_at"] > datetime.now()
+                return {
+                    "active": active,
+                    "plan_code": row["plan_code"],
+                    "title": row["title"],
+                    "status": row["status"],
+                    "expires_at": row["expires_at"],
+                    "duration_days": row["duration_days"],
+                    "storage_limit_bytes": row["storage_limit_bytes"],
+                }
+    except Exception:
+        # До применения новой схемы старые инсталляции считаются бесплатными.
+        return {"active": False, "plan_code": None, "expires_at": None}
+
+
+def has_active_subscription(user_id: int) -> bool:
+    return bool(get_subscription_status(user_id).get("active"))
+
+
+def activate_stub_subscription(user_id: int) -> dict:
+    """Тестовая активация подписки до подключения реального провайдера."""
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                INSERT INTO user_subscriptions
+                    (user_id, plan_code, status, provider, provider_subscription_id,
+                     started_at, expires_at, metadata, updated_at)
+                VALUES (
+                    %s, %s, 'active', 'stub', %s, CURRENT_TIMESTAMP,
+                    CURRENT_TIMESTAMP + make_interval(days => %s), %s::jsonb, CURRENT_TIMESTAMP
+                )
+                RETURNING *
+            """, (
+                user_id,
+                settings.SUBSCRIPTION_PLAN_CODE,
+                f"stub-{user_id}-{uuid.uuid4().hex}",
+                settings.SUBSCRIPTION_DURATION_DAYS,
+                json.dumps({"source": "development_stub"}),
+            ))
+            row = cur.fetchone()
+            conn.commit()
+            return dict(row)
+
+
+def cancel_stub_subscription(user_id: int) -> bool:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE user_subscriptions
+                SET cancel_at_period_end = TRUE, updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = %s AND status = 'active' AND expires_at > CURRENT_TIMESTAMP
+            """, (user_id,))
+            changed = cur.rowcount > 0
+            conn.commit()
+            return changed
+
+
+def get_storage_usage(user_id: int) -> int:
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM storage_objects WHERE owner_id = %s", (user_id,))
+                return int(cur.fetchone()[0] or 0)
+    except Exception:
+        return 0
+
+
+def get_storage_limit(user_id: int) -> Optional[int]:
+    status = get_subscription_status(user_id)
+    if status.get("active"):
+        return None
+    return settings.FREE_STORAGE_LIMIT_BYTES
+
+
+def ensure_storage_available(user_id: Optional[int], additional_bytes: int) -> None:
+    if not user_id or additional_bytes <= 0:
+        return
+    limit = get_storage_limit(user_id)
+    if limit is None:
+        return
+    used = get_storage_usage(user_id)
+    if used + additional_bytes > limit:
+        raise ValueError(
+            f"Превышен лимит хранилища: доступно {max(0, limit - used)} байт, "
+            f"требуется {additional_bytes} байт."
+        )
+
+
+def register_storage_object(
+        owner_id: Optional[int], object_url: str, size_bytes: int,
+        content_type: str = "", category: str = "upload"
+) -> None:
+    if not owner_id or not object_url or size_bytes < 0:
+        return
+    object_key = object_url.removeprefix("/media/")
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO storage_objects
+                    (owner_id, object_url, object_key, size_bytes, content_type, category)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (object_url) DO UPDATE SET
+                    owner_id = EXCLUDED.owner_id,
+                    size_bytes = EXCLUDED.size_bytes,
+                    content_type = EXCLUDED.content_type,
+                    category = EXCLUDED.category
+            """, (owner_id, object_url, object_key, size_bytes, content_type, category))
+            conn.commit()
+
+
+def remove_storage_object(object_url: Optional[str], owner_id: Optional[int] = None) -> None:
+    if not object_url:
+        return
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                if owner_id:
+                    cur.execute("DELETE FROM storage_objects WHERE object_url = %s AND owner_id = %s", (object_url, owner_id))
+                else:
+                    cur.execute("DELETE FROM storage_objects WHERE object_url = %s", (object_url,))
+                conn.commit()
+    except Exception:
+        pass
 
 
 def _get_user_id(cur, username: str) -> Optional[int]:
@@ -330,9 +580,14 @@ async def read_upload_limited(
     return b"".join(chunks)
 
 
-def upload_asset_file(file_bytes: bytes, filename: str, content_type: str, folder: str = "assets") -> str:
+def upload_asset_file(
+        file_bytes: bytes, filename: str, content_type: str,
+        folder: str = "assets", owner_id: Optional[int] = None,
+        category: str = "asset"
+) -> str:
     if not file_bytes:
         raise ValueError("Пустой файл.")
+    ensure_storage_available(owner_id, len(file_bytes))
     raw_name = (filename or '').replace('\\', '/').split('/')[-1]
     ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else 'bin'
 
@@ -344,13 +599,17 @@ def upload_asset_file(file_bytes: bytes, filename: str, content_type: str, folde
         Body=file_bytes,
         ContentType=content_type or "application/octet-stream"
     )
-    return f"/media/{key}"
+    url = f"/media/{key}"
+    register_storage_object(owner_id, url, len(file_bytes), content_type, category)
+    return url
 
 
 async def upload_image_to_s3(
         file: UploadFile,
         prefix: str = "maps",
-        max_size: int = DEFAULT_MAX_UPLOAD_SIZE
+        max_size: int = DEFAULT_MAX_UPLOAD_SIZE,
+        owner_id: Optional[int] = None,
+        category: str = "upload"
 ) -> str:
     raw_name = (file.filename or '').replace('\\', '/').split('/')[-1]
     ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else 'png'
@@ -374,6 +633,7 @@ async def upload_image_to_s3(
     if total == 0:
         raise ValueError("Пустой файл.")
     content = b"".join(chunks)
+    ensure_storage_available(owner_id, len(content))
 
     filename = f"{prefix}/{uuid.uuid4().hex}.{ext}"
     s3_client.put_object(
@@ -382,13 +642,17 @@ async def upload_image_to_s3(
         Body=content,
         ContentType=content_type or 'image/png'
     )
-    return f"/media/{filename}"
+    url = f"/media/{filename}"
+    register_storage_object(owner_id, url, len(content), content_type, category)
+    return url
 
 
 async def upload_image_to_local(
         file: UploadFile,
         prefix: str = "maps",
-        max_size: int = DEFAULT_MAX_UPLOAD_SIZE
+        max_size: int = DEFAULT_MAX_UPLOAD_SIZE,
+        owner_id: Optional[int] = None,
+        category: str = "upload"
 ) -> str:
     """Сохраняет изображение на сервере и возвращает URL /media/.
 
@@ -403,12 +667,15 @@ async def upload_image_to_local(
     if content_type not in ALLOWED_IMAGE_TYPES:
         raise ValueError("Неподдерживаемый MIME-тип изображения.")
     content = await read_upload_limited(file, max_size)
+    ensure_storage_available(owner_id, len(content))
     folder = re.sub(r"[^a-zA-Z0-9_-]", "", prefix)[:40] or "uploads"
     target_dir = settings.MEDIA_DIR / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex}.{ext}"
     target.write_bytes(content)
-    return f"/media/{folder}/{target.name}"
+    url = f"/media/{folder}/{target.name}"
+    register_storage_object(owner_id, url, len(content), content_type, category)
+    return url
 
 
 # ============================================================
@@ -1476,57 +1743,6 @@ def get_spells_for_class(char_class: str, char_level: int, known_spells: Optiona
 
 
 def get_prep_monsters_payload(user_id: int) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    Загружает базовых монстров (SRD), доступные пользователю паки с монстрами
-    и полный список кастомных монстров, входящих в эти паки.
-    """
-    with get_db_connection() as conn:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # 1. Базовые монстры
-            cur.execute("SELECT * FROM default_monsters ORDER BY name ASC")
-            base_monsters = cur.fetchall()
-
-            # 2. Доступные пользователю паки с монстрами (свои + купленные)
-            cur.execute("""
-                SELECT DISTINCT p.id, p.title, COUNT(ma.id) AS monster_count
-                FROM packs p
-                JOIN pack_assets pa ON p.id = pa.pack_id
-                JOIN marketplace_assets ma ON pa.asset_id = ma.id
-                LEFT JOIN user_purchases up ON p.id = up.pack_id
-                WHERE ma.asset_type = 'monster'
-                  AND (p.author_id = %s OR up.user_id = %s)
-                GROUP BY p.id, p.title
-                ORDER BY p.title ASC
-            """, (user_id, user_id))
-            user_packs = cur.fetchall()
-
-            pack_monsters = []
-            if user_packs:
-                pack_ids = [str(p['id']) for p in user_packs]
-                # 3. Ассеты монстров из этих паков
-                cur.execute("""
-                    SELECT 
-                        ma.title AS name,
-                        cm.armor_class,
-                        cm.hit_points,
-                        cm.challenge_rating,
-                        cm.speed,
-                        cm.meta,
-                        cm.attributes,
-                        cm.traits,
-                        cm.actions,
-                        cm.legendary_actions,
-                        cm.token_url AS token_image,
-                        pa.pack_id
-                    FROM pack_assets pa
-                    JOIN marketplace_assets ma ON pa.asset_id = ma.id
-                    JOIN custom_monsters cm ON ma.id = cm.asset_id
-                    WHERE pa.pack_id = ANY(%s::uuid[])
-                """, (pack_ids,))
-                pack_monsters = cur.fetchall()
-
-    return {
-        "monsters": base_monsters,
-        "user_packs": user_packs,
-        "pack_monsters": pack_monsters
-    }
+    """Совместимый делегат единого сервиса подготовки бестиария."""
+    from routers.master import get_prep_monsters_payload as load_prep_payload
+    return load_prep_payload(user_id)
