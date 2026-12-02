@@ -165,7 +165,15 @@ def _request_origin_is_allowed(request: Request) -> bool:
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     # 1. Проверяем исключения (для наполнения базы)
-    exempt_paths = ("/monsters/new",)
+    # Тестовая подписка не вызывает внешний платёжный провайдер и работает
+    # через обычные HTML-формы. Некоторые HTTP/1.0 reverse proxy удаляют
+    # Origin/Referer, поэтому эти два авторизованных действия проверяются
+    # самой зависимостью get_current_user, но не блокируются origin-guard.
+    exempt_paths = (
+        "/monsters/new",
+        "/subscription/activate",
+        "/subscription/cancel",
+    )
     is_exempt = any(request.url.path.startswith(p) for p in exempt_paths)
 
     # 2. CSRF / Origin проверка
