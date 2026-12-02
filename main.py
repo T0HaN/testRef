@@ -92,7 +92,19 @@ def _request_origin_is_allowed(request: Request) -> bool:
         return False
 
     source_origin = _normalized_origin(source)
-    request_origin = _normalized_origin(str(request.base_url))
+    # За reverse proxy request.base_url обычно содержит внутренний HTTP-адрес,
+    # тогда как браузер присылает внешний HTTPS Origin/Referer. Учитываем
+    # стандартные forwarded-заголовки, которые устанавливает nginx/Ingress.
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip()
+    forwarded_host = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+    effective_host = forwarded_host or request.headers.get("host", "").strip()
+    effective_proto = forwarded_proto or (
+        "https" if request.headers.get("x-forwarded-ssl", "").lower() == "on" else request.url.scheme
+    )
+    if (forwarded_proto or forwarded_host) and effective_host:
+        request_origin = _normalized_origin(f"{effective_proto}://{effective_host}")
+    else:
+        request_origin = _normalized_origin(str(request.base_url))
     configured = {_normalized_origin(settings.APP_BASE_URL)}
     configured.update(
         _normalized_origin(origin.strip())
@@ -100,7 +112,12 @@ def _request_origin_is_allowed(request: Request) -> bool:
         if origin.strip()
     )
     configured.discard("")
-    return source_origin == request_origin or source_origin in configured
+    same_request_host = False
+    try:
+        same_request_host = urlsplit(source_origin).netloc == urlsplit(request_origin).netloc
+    except ValueError:
+        pass
+    return source_origin == request_origin or same_request_host or source_origin in configured
 
 
 # @app.middleware("http")
